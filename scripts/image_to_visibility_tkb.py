@@ -19,6 +19,7 @@ from radio_utils import (
     load_fits_plane,
     parse_array_config,
     parse_index_list,
+    resolve_torch_device,
     visibility_ktraj_from_uv,
 )
 
@@ -55,8 +56,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--device",
-        default="cpu",
-        help="Torch device for NUFFT evaluation. Default: cpu",
+        default="auto",
+        help="Torch device for NUFFT evaluation. Default: auto (cuda if available, else cpu)",
     )
     parser.add_argument(
         "--dtype",
@@ -105,7 +106,7 @@ def main() -> None:
 
     ktraj = visibility_ktraj_from_uv(u_lambda.ravel(), v_lambda.ravel(), header)
 
-    device = torch.device(args.device)
+    device = resolve_torch_device(args.device)
     image_dtype = getattr(torch, args.dtype)
     module_dtype = torch.float32 if image_dtype == torch.complex64 else torch.float64
     plane_native = np.array(plane, dtype=np.float32 if module_dtype == torch.float32 else np.float64, copy=True)
@@ -180,6 +181,7 @@ def main() -> None:
     print(f"Snapshot hour angle: {args.hour_angle_hour:.6f} hr")
     print(f"Declination used: {dec_deg:.6f} deg")
     print(f"Latitude from COFA: {lat_deg:.6f} deg")
+    print(f"Resolved device: {device}")
     print(f"ktraj shape: {ktraj.shape}")
     print(
         f"omega range: [{ktraj.min():.6f}, {ktraj.max():.6f}] rad/voxel "

@@ -11,7 +11,7 @@ import numpy as np
 import torch
 import torchkbnufft as tkbn
 
-from radio_utils import load_fits_plane, parse_index_list, visibility_ktraj_from_uv
+from radio_utils import load_fits_plane, parse_index_list, resolve_torch_device, visibility_ktraj_from_uv
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -28,8 +28,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--device",
-        default="cpu",
-        help="Torch device for NUFFT evaluation. Default: cpu",
+        default="auto",
+        help="Torch device for NUFFT evaluation. Default: auto (cuda if available, else cpu)",
     )
     parser.add_argument(
         "--dtype",
@@ -61,7 +61,7 @@ def main() -> None:
 
     ktraj = visibility_ktraj_from_uv(u_lambda, v_lambda, header)
 
-    device = torch.device(args.device)
+    device = resolve_torch_device(args.device)
     image_dtype = getattr(torch, args.dtype)
     module_dtype = torch.float32 if image_dtype == torch.complex64 else torch.float64
 
@@ -141,6 +141,7 @@ def main() -> None:
     print(f"Saved adjoint reconstruction plot to {png_path}")
     print(f"Selected plane shape: {plane.shape}")
     print(f"Leading-dimension selection: {selection if selection else '(none)'}")
+    print(f"Resolved device: {device}")
     print(f"ktraj shape: {ktraj.shape}")
     print(f"Scale factor applied to real adjoint image: {scale:.6g}")
     print(f"Residual RMSE: {np.sqrt(mse):.6g}")

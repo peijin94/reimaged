@@ -170,6 +170,7 @@ def load_fits_plane(
         raise ValueError(f"Selected plane must be 2D, got shape {plane.shape}.")
 
     plane, header = zero_pad_plane_and_header(plane, header, pad_factor=pad_factor)
+    plane = sanitize_image_plane(plane)
 
     try:
         wcs = WCS(header).celestial
@@ -220,6 +221,14 @@ def zero_pad_plane_and_header(
     return padded_plane, padded_header
 
 
+def sanitize_image_plane(plane: np.ndarray) -> np.ndarray:
+    sanitized = np.array(plane, copy=True)
+    bad_mask = ~np.isfinite(sanitized)
+    bad_mask |= sanitized < 0
+    sanitized[bad_mask] = 0.0
+    return sanitized
+
+
 def parse_index_list(text: str | None) -> tuple[int, ...] | None:
     if text is None or text.strip() == "":
         return None
@@ -264,3 +273,11 @@ def hermitian_augment_uv_vis(
         return u_aug, v_aug, None
     vis_aug = np.concatenate([vis, np.conjugate(vis)])
     return u_aug, v_aug, vis_aug
+
+
+def resolve_torch_device(device_arg: str):
+    import torch
+
+    if device_arg == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(device_arg)

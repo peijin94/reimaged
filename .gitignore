@@ -50,3 +50,8 @@ solar_disk_model_20201126.npz
 
 # Large raw data
 *.fits
+
+
+*.png
+
+*.npz
