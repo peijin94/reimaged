@@ -9,16 +9,14 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
-import torchkbnufft as tkbn
+import sys
 
-from radio_utils import (
-    hermitian_augment_uv_vis,
-    load_fits_plane,
-    load_visibility_npz,
-    parse_index_list,
-    resolve_torch_device,
-    visibility_ktraj_from_uv,
-)
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from operators import SnapshotNufftOperator
+from radio_utils import load_fits_plane, load_visibility_npz, parse_index_list, resolve_torch_device
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -67,20 +65,18 @@ def main() -> None:
     )
     u_lambda, v_lambda, _vis = load_visibility_npz(args.vis_npz)
 
-    if not args.no_hermitian:
-        u_lambda, v_lambda, _ = hermitian_augment_uv_vis(u_lambda, v_lambda)
-
-    ktraj = visibility_ktraj_from_uv(u_lambda, v_lambda, header)
-
     device = resolve_torch_device(args.device)
-    image_dtype = getattr(torch, args.dtype)
-    module_dtype = torch.float32 if image_dtype == torch.complex64 else torch.float64
-
-    unit_vis = torch.ones((1, 1, len(u_lambda)), dtype=image_dtype, device=device)
-    ktraj_tensor = torch.as_tensor(ktraj, dtype=torch.float32, device=device)
-
-    adjoint = tkbn.KbNufftAdjoint(im_size=plane.shape, device=device, dtype=module_dtype)
-    psf_tensor = adjoint(unit_vis, ktraj_tensor, norm="ortho")
+    operator = SnapshotNufftOperator.from_uv(
+        image_shape=plane.shape,
+        u_lambda=u_lambda,
+        v_lambda=v_lambda,
+        header=header,
+        device=device,
+        dtype=args.dtype,
+        hermitian=not args.no_hermitian,
+    )
+    unit_vis = torch.ones((1, 1, operator.num_samples), dtype=operator.complex_dtype, device=device)
+    psf_tensor = operator.adjoint(unit_vis)
     psf = psf_tensor.detach().cpu().numpy()[0, 0]
     psf_real = np.real(psf)
     psf_abs = np.abs(psf)
@@ -147,7 +143,7 @@ def main() -> None:
     print(f"Selected plane shape: {plane.shape}")
     print(f"Leading-dimension selection: {selection if selection else '(none)'}")
     print(f"Resolved device: {device}")
-    print(f"ktraj shape: {ktraj.shape}")
+    print(f"ktraj shape: {tuple(operator.ktraj_tensor.shape)}")
     print(f"Hermitian augmentation: {not args.no_hermitian}")
     print(f"Peak index: {peak_index}")
     print(f"Peak magnitude: {peak_value:.6g}")

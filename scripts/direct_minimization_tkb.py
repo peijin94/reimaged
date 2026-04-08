@@ -116,6 +116,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Relative residual stopping tolerance for CG. Default: 1e-6",
     )
     parser.add_argument(
+        "--use-toeplitz",
+        action="store_true",
+        help="Use torchkbnufft Toeplitz embedding for normal-operator evaluations when available.",
+    )
+    parser.add_argument(
         "--no-hermitian",
         action="store_true",
         help="Do not mirror the UV sampling and visibilities with Hermitian augmentation.",
@@ -179,6 +184,7 @@ def main() -> None:
         dtype=args.dtype,
         weights=weights,
         hermitian=not args.no_hermitian,
+        use_toeplitz=args.use_toeplitz,
     )
 
     result = solve_weighted_least_squares(
@@ -199,6 +205,11 @@ def main() -> None:
     recon_real = result.image.detach().cpu().numpy()[0, 0]
     recon_abs = np.abs(recon_real)
     dirty_init = result.dirty_init.detach().cpu().numpy()[0, 0]
+    plane_native = np.array(plane, copy=True)
+    denom = np.vdot(recon_real.ravel(), recon_real.ravel()).real
+    scale = 1.0 if denom == 0.0 else float(np.vdot(recon_real.ravel(), plane_native.ravel()).real / denom)
+    recon_scaled = recon_real * scale
+    residual_image = plane_native - recon_scaled
     pred_vis = result.pred_vis.detach().cpu().numpy().reshape(-1)
     if operator.hermitian:
         vis_for_output = operator.as_visibility_tensor(vis).detach().cpu().numpy().reshape(-1)
@@ -216,7 +227,10 @@ def main() -> None:
         npz_path,
         recon_real=recon_real,
         recon_abs=recon_abs,
+        recon_scaled=recon_scaled,
         dirty_init=dirty_init,
+        residual_image=residual_image,
+        scale=scale,
         pred_vis_real=np.real(pred_vis),
         pred_vis_imag=np.imag(pred_vis),
         vis_target_real=np.real(vis_for_output),
@@ -243,12 +257,14 @@ def main() -> None:
         hermitian_augmented=not args.no_hermitian,
         weight_mode=args.weights,
         used_weight_file=args.weight_file if args.weight_file else "",
+        use_toeplitz=args.use_toeplitz,
     )
 
     vmin_dirty = float(np.nanpercentile(dirty_init, 1.0))
     vmax_dirty = float(np.nanpercentile(dirty_init, 99.5))
-    vmin_recon = float(np.nanpercentile(recon_real, 1.0))
-    vmax_recon = float(np.nanpercentile(recon_real, 99.5))
+    vmin_recon = float(np.nanpercentile(recon_scaled, 1.0))
+    vmax_recon = float(np.nanpercentile(recon_scaled, 99.5))
+    diff_lim = float(np.nanpercentile(np.abs(residual_image), 99.5))
     residual_order = np.argsort(np.abs(vis_residual))[::-1]
 
     fig, axes = plt.subplots(2, 2, figsize=(13, 10))
@@ -259,17 +275,23 @@ def main() -> None:
     axes[0, 0].set_ylabel("Pixel Y")
     fig.colorbar(im0, ax=axes[0, 0], pad=0.02)
 
-    im1 = axes[0, 1].imshow(recon_real, origin="lower", cmap="inferno", vmin=vmin_recon, vmax=vmax_recon)
+    im1 = axes[0, 1].imshow(recon_scaled, origin="lower", cmap="inferno", vmin=vmin_recon, vmax=vmax_recon)
     axes[0, 1].set_title("Direct-Minimization Image")
     axes[0, 1].set_xlabel("Pixel X")
     axes[0, 1].set_ylabel("Pixel Y")
     fig.colorbar(im1, ax=axes[0, 1], pad=0.02)
 
-    axes[1, 0].plot(np.abs(vis_residual[residual_order]), linewidth=1.0)
-    axes[1, 0].set_title("|Visibility Residual| (sorted)")
-    axes[1, 0].set_xlabel("Sorted sample index")
-    axes[1, 0].set_ylabel("|pred - target|")
-    axes[1, 0].grid(True, alpha=0.25)
+    im2 = axes[1, 0].imshow(
+        residual_image,
+        origin="lower",
+        cmap="coolwarm",
+        vmin=-diff_lim,
+        vmax=diff_lim,
+    )
+    axes[1, 0].set_title("Residual: template - scaled direct")
+    axes[1, 0].set_xlabel("Pixel X")
+    axes[1, 0].set_ylabel("Pixel Y")
+    fig.colorbar(im2, ax=axes[1, 0], pad=0.02)
 
     iterations_axis = np.arange(len(result.losses))
     axes[1, 1].semilogy(iterations_axis, np.maximum(result.losses, 1e-12), marker="o", label="Total")
@@ -311,6 +333,7 @@ def main() -> None:
     print(f"Initialization: {args.init}")
     print(f"Hermitian augmentation: {not args.no_hermitian}")
     print(f"Weight mode: {args.weights}")
+    print(f"Use Toeplitz acceleration: {args.use_toeplitz}")
     if args.weight_file:
         print(f"Weight file: {args.weight_file}")
     print(f"L2 lambda: {args.lambda_l2:.6g}")
@@ -326,6 +349,8 @@ def main() -> None:
     print(f"Initial weighted chi^2: {result.weighted_chi_square[0]:.6g}")
     print(f"Final weighted chi^2: {result.weighted_chi_square[-1]:.6g}")
     print(f"Final mean |vis residual|: {np.mean(np.abs(vis_residual)):.6g}")
+    print(f"Scale factor applied to direct image: {scale:.6g}")
+    print(f"Residual RMSE: {np.sqrt(np.mean(np.square(residual_image))):.6g}")
 
 
 if __name__ == "__main__":

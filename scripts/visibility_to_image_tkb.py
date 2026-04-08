@@ -8,10 +8,14 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-import torch
-import torchkbnufft as tkbn
+import sys
 
-from radio_utils import load_fits_plane, parse_index_list, resolve_torch_device, visibility_ktraj_from_uv
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from operators import SnapshotNufftOperator
+from radio_utils import load_fits_plane, load_visibility_npz, parse_index_list, resolve_torch_device
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -53,23 +57,18 @@ def main() -> None:
         hdu_index=args.hdu,
         leading_indices=parse_index_list(args.indices),
     )
-
-    with np.load(args.vis_npz) as vis_npz:
-        u_lambda = np.asarray(vis_npz["u_lambda"], dtype=np.float32)
-        v_lambda = np.asarray(vis_npz["v_lambda"], dtype=np.float32)
-        vis = np.asarray(vis_npz["vis_real"]) + 1j * np.asarray(vis_npz["vis_imag"])
-
-    ktraj = visibility_ktraj_from_uv(u_lambda, v_lambda, header)
+    u_lambda, v_lambda, vis = load_visibility_npz(args.vis_npz)
 
     device = resolve_torch_device(args.device)
-    image_dtype = getattr(torch, args.dtype)
-    module_dtype = torch.float32 if image_dtype == torch.complex64 else torch.float64
-
-    vis_tensor = torch.as_tensor(vis, dtype=image_dtype, device=device)[None, None, :]
-    ktraj_tensor = torch.as_tensor(ktraj, dtype=torch.float32, device=device)
-
-    adjoint = tkbn.KbNufftAdjoint(im_size=plane.shape, device=device, dtype=module_dtype)
-    recon_tensor = adjoint(vis_tensor, ktraj_tensor, norm="ortho")
+    operator = SnapshotNufftOperator.from_uv(
+        image_shape=plane.shape,
+        u_lambda=u_lambda,
+        v_lambda=v_lambda,
+        header=header,
+        device=device,
+        dtype=args.dtype,
+    )
+    recon_tensor = operator.adjoint(vis)
     recon = recon_tensor.detach().cpu().numpy()[0, 0]
 
     recon_real = np.real(recon)
@@ -142,7 +141,7 @@ def main() -> None:
     print(f"Selected plane shape: {plane.shape}")
     print(f"Leading-dimension selection: {selection if selection else '(none)'}")
     print(f"Resolved device: {device}")
-    print(f"ktraj shape: {ktraj.shape}")
+    print(f"ktraj shape: {tuple(operator.ktraj_tensor.shape)}")
     print(f"Scale factor applied to real adjoint image: {scale:.6g}")
     print(f"Residual RMSE: {np.sqrt(mse):.6g}")
 

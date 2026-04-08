@@ -1,6 +1,12 @@
 # Reimaged Autograd Reconstruction
 
-This document explains [reimaged.py](../scripts/reimaged.py) in detail.
+This document explains [reimaged.py](../scripts/reimaged.py), which is the repository's experimental autograd-based image-parameter optimization path.
+
+Important status note:
+
+- this script is no longer the main reconstruction path in the repo
+- the primary maintained operator / solver framework is now documented in [README.md](../README.md) and [compress_sensing.md](./compress_sensing.md)
+- `reimaged.py` remains useful as an experimental free-image optimization sandbox
 
 The script is different from the earlier iterative solver in one important way:
 

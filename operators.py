@@ -30,6 +30,8 @@ class SnapshotNufftOperator:
         weights: np.ndarray | torch.Tensor | None = None,
         hermitian: bool = False,
         base_sample_count: int | None = None,
+        use_toeplitz: bool = False,
+        toeplitz_kernel: torch.Tensor | np.ndarray | None = None,
     ) -> None:
         self.image_shape = tuple(int(v) for v in image_shape)
         self.device = torch.device(device)
@@ -37,6 +39,8 @@ class SnapshotNufftOperator:
         self.real_dtype = _real_dtype_from_complex(self.complex_dtype)
         self.module_dtype = self.real_dtype
         self.hermitian = bool(hermitian)
+        self.use_toeplitz = bool(use_toeplitz)
+        self.toeplitz_kernel = toeplitz_kernel
 
         ktraj_array = np.asarray(ktraj, dtype=np.float32)
         if ktraj_array.ndim != 2 or ktraj_array.shape[0] != 2:
@@ -52,6 +56,8 @@ class SnapshotNufftOperator:
             dtype=self.module_dtype,
         )
         self.residual_weights = self._prepare_weights(weights)
+        self.toep_nufft = tkbn.ToepNufft() if self.use_toeplitz else None
+        self.toeplitz_kernel = self._prepare_toeplitz_kernel(toeplitz_kernel)
 
     @classmethod
     def from_uv(
@@ -64,6 +70,8 @@ class SnapshotNufftOperator:
         dtype: torch.dtype | str = torch.complex64,
         weights: np.ndarray | torch.Tensor | None = None,
         hermitian: bool = False,
+        use_toeplitz: bool = False,
+        toeplitz_kernel: torch.Tensor | np.ndarray | None = None,
     ) -> "SnapshotNufftOperator":
         u_array = np.asarray(u_lambda, dtype=float).reshape(-1)
         v_array = np.asarray(v_lambda, dtype=float).reshape(-1)
@@ -83,6 +91,8 @@ class SnapshotNufftOperator:
             weights=weights,
             hermitian=hermitian,
             base_sample_count=base_sample_count,
+            use_toeplitz=use_toeplitz,
+            toeplitz_kernel=toeplitz_kernel,
         )
 
     def _prepare_weights(self, weights: np.ndarray | torch.Tensor | None) -> torch.Tensor:
@@ -97,6 +107,28 @@ class SnapshotNufftOperator:
                 f"Expected {self.num_samples} residual weights, got {weight_tensor.numel()}."
             )
         return weight_tensor.reshape(1, 1, self.num_samples)
+
+    def _prepare_toeplitz_kernel(
+        self,
+        toeplitz_kernel: torch.Tensor | np.ndarray | None,
+    ) -> torch.Tensor | None:
+        if not self.use_toeplitz:
+            return None
+
+        if toeplitz_kernel is not None:
+            return torch.as_tensor(
+                toeplitz_kernel,
+                dtype=self.complex_dtype,
+                device=self.device,
+            )
+
+        kernel_weights = self.residual_weights.reshape(1, -1).square().to(self.real_dtype)
+        return tkbn.calc_toeplitz_kernel(
+            self.ktraj_tensor,
+            im_size=self.image_shape,
+            weights=kernel_weights,
+            norm="ortho",
+        ).to(device=self.device, dtype=self.complex_dtype)
 
     def as_image_tensor(self, image: np.ndarray | torch.Tensor) -> torch.Tensor:
         tensor = torch.as_tensor(image, device=self.device)
@@ -142,9 +174,23 @@ class SnapshotNufftOperator:
         vis_tensor = self.as_visibility_tensor(vis)
         return vis_tensor * self.residual_weights.to(self.complex_dtype)
 
+    def apply_weights(self, vis: torch.Tensor) -> torch.Tensor:
+        return self.apply_residual_weights(vis)
+
     def apply_normal_weights(self, vis: torch.Tensor) -> torch.Tensor:
         vis_tensor = self.as_visibility_tensor(vis)
         return vis_tensor * self.residual_weights.square().to(self.complex_dtype)
+
+    def data_residual(
+        self,
+        image: np.ndarray | torch.Tensor,
+        target_vis: np.ndarray | torch.Tensor,
+        weighted: bool = False,
+    ) -> torch.Tensor:
+        residual = self.forward(image) - self.as_visibility_tensor(target_vis)
+        if weighted:
+            return self.apply_residual_weights(residual)
+        return residual
 
     def weighted_data_fidelity(
         self,
@@ -157,7 +203,10 @@ class SnapshotNufftOperator:
 
     def normal(self, image: np.ndarray | torch.Tensor, l2_lambda: float = 0.0) -> torch.Tensor:
         image_tensor = self.as_image_tensor(image)
-        normal_term = self.adjoint(self.apply_normal_weights(self.forward(image_tensor)))
+        if self.toeplitz_kernel is not None and self.toep_nufft is not None:
+            normal_term = self.toep_nufft(image_tensor, self.toeplitz_kernel, norm="ortho")
+        else:
+            normal_term = self.adjoint(self.apply_normal_weights(self.forward(image_tensor)))
         if l2_lambda:
             normal_term = normal_term + float(l2_lambda) * image_tensor
         return normal_term

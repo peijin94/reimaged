@@ -15,7 +15,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from operators import SnapshotNufftOperator
-from solvers import solve_l1_sparse_imaging
+from solvers import solve_l1_sparse_imaging, solve_wavelet_sparse_imaging
 from scripts.radio_utils import (
     load_fits_plane,
     load_visibility_npz,
@@ -44,9 +44,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--prior",
-        choices=["l1"],
+        choices=["l1", "wavelet"],
         default="l1",
-        help="Compressed-sensing prior. Current implementation: l1. Default: l1",
+        help="Compressed-sensing prior. Current implementations: l1, wavelet. Default: l1",
     )
     parser.add_argument(
         "--solver",
@@ -71,6 +71,24 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=1e-2,
         help="Image-domain L1 regularization strength. Default: 1e-2",
+    )
+    parser.add_argument(
+        "--lambda-wavelet",
+        type=float,
+        default=1e-2,
+        help="Wavelet-detail sparsity strength. Default: 1e-2",
+    )
+    parser.add_argument(
+        "--wavelet",
+        choices=["haar"],
+        default="haar",
+        help="Built-in wavelet family. Current implementation: haar. Default: haar",
+    )
+    parser.add_argument(
+        "--wavelet-levels",
+        type=int,
+        default=1,
+        help="Number of Haar decomposition levels. Default: 1",
     )
     parser.add_argument(
         "--positivity",
@@ -108,6 +126,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.9,
         help="Scale factor on the estimated stable step size. Default: 0.9",
+    )
+    parser.add_argument(
+        "--use-toeplitz",
+        action="store_true",
+        help="Use torchkbnufft Toeplitz embedding for normal-operator evaluations when available.",
     )
     parser.add_argument(
         "--no-hermitian",
@@ -172,20 +195,45 @@ def main() -> None:
         dtype=args.dtype,
         weights=weights,
         hermitian=not args.no_hermitian,
+        use_toeplitz=args.use_toeplitz,
     )
 
-    result = solve_l1_sparse_imaging(
-        operator=operator,
-        target_vis=vis,
-        solver=args.solver,
-        init=args.init,
-        iterations=args.iterations,
-        lambda_l1=args.lambda_l1,
-        positivity=args.positivity,
-        step_size=args.step_size,
-        power_iters=args.power_iters,
-        step_scale=args.step_scale,
-    )
+    if args.prior == "wavelet":
+        result = solve_wavelet_sparse_imaging(
+            operator=operator,
+            target_vis=vis,
+            solver=args.solver,
+            init=args.init,
+            iterations=args.iterations,
+            lambda_wavelet=args.lambda_wavelet,
+            wavelet=args.wavelet,
+            levels=args.wavelet_levels,
+            positivity=args.positivity,
+            step_size=args.step_size,
+            power_iters=args.power_iters,
+            step_scale=args.step_scale,
+        )
+        regularizer_name = "Wavelet penalty"
+        regularizer_values = result.wavelet_penalty
+        regularizer_key = "wavelet_penalty"
+        lambda_label = f"lambda_w={result.lambda_wavelet:.3g}"
+    else:
+        result = solve_l1_sparse_imaging(
+            operator=operator,
+            target_vis=vis,
+            solver=args.solver,
+            init=args.init,
+            iterations=args.iterations,
+            lambda_l1=args.lambda_l1,
+            positivity=args.positivity,
+            step_size=args.step_size,
+            power_iters=args.power_iters,
+            step_scale=args.step_scale,
+        )
+        regularizer_name = "L1 penalty"
+        regularizer_values = result.l1_penalty
+        regularizer_key = "l1_penalty"
+        lambda_label = f"lambda1={result.lambda_l1:.3g}"
 
     recon_real = result.image.detach().cpu().numpy()[0, 0]
     dirty_init = result.dirty_init.detach().cpu().numpy()[0, 0]
@@ -214,7 +262,7 @@ def main() -> None:
         vis_residual_imag=np.imag(vis_residual),
         losses=result.losses,
         data_fidelity=result.data_fidelity,
-        l1_penalty=result.l1_penalty,
+        **{regularizer_key: regularizer_values},
         weighted_chi_square=result.weighted_chi_square,
         iteration_times_s=result.iteration_times_s,
         cumulative_times_s=result.cumulative_times_s,
@@ -227,11 +275,15 @@ def main() -> None:
         iterations_run=result.iterations_run,
         step_size=result.step_size,
         estimated_lipschitz=result.estimated_lipschitz,
-        lambda_l1=result.lambda_l1,
+        lambda_l1=getattr(result, "lambda_l1", np.nan),
+        lambda_wavelet=getattr(result, "lambda_wavelet", np.nan),
+        wavelet=getattr(result, "wavelet", ""),
+        wavelet_levels=getattr(result, "levels", 0),
         positivity=result.positivity,
         hermitian_augmented=not args.no_hermitian,
         weight_mode=args.weights,
         used_weight_file=args.weight_file if args.weight_file else "",
+        use_toeplitz=args.use_toeplitz,
     )
 
     vmin_dirty = float(np.nanpercentile(dirty_init, 1.0))
@@ -263,7 +315,7 @@ def main() -> None:
     iterations_axis = np.arange(len(result.losses))
     axes[1, 1].semilogy(iterations_axis, np.maximum(result.losses, 1e-12), marker="o", label="Total")
     axes[1, 1].semilogy(iterations_axis, np.maximum(result.data_fidelity, 1e-12), marker="o", label="Data fidelity")
-    axes[1, 1].semilogy(iterations_axis, np.maximum(result.l1_penalty, 1e-12), marker="o", label="L1 penalty")
+    axes[1, 1].semilogy(iterations_axis, np.maximum(regularizer_values, 1e-12), marker="o", label=regularizer_name)
     axes[1, 1].semilogy(iterations_axis, np.maximum(result.weighted_chi_square, 1e-12), marker="o", label="Weighted chi^2")
     axes[1, 1].set_title("Objective History")
     axes[1, 1].set_xlabel("Recorded state")
@@ -280,7 +332,7 @@ def main() -> None:
     fig.suptitle(
         (
             f"CS imaging | prior={args.prior} | solver={args.solver} | "
-            f"lambda1={args.lambda_l1:.3g} | positivity={args.positivity} | "
+            f"{lambda_label} | positivity={args.positivity} | "
             f"total={result.total_runtime_s:.2f}s"
         ),
         fontsize=11,
@@ -301,9 +353,15 @@ def main() -> None:
     print(f"Positivity: {args.positivity}")
     print(f"Hermitian augmentation: {not args.no_hermitian}")
     print(f"Weight mode: {args.weights}")
+    print(f"Use Toeplitz acceleration: {args.use_toeplitz}")
     if args.weight_file:
         print(f"Weight file: {args.weight_file}")
-    print(f"Lambda L1: {result.lambda_l1:.6g}")
+    if args.prior == "wavelet":
+        print(f"Wavelet family: {result.wavelet}")
+        print(f"Wavelet levels: {result.levels}")
+        print(f"Lambda wavelet: {result.lambda_wavelet:.6g}")
+    else:
+        print(f"Lambda L1: {result.lambda_l1:.6g}")
     print(f"Step size: {result.step_size:.6g}")
     print(f"Estimated Lipschitz constant: {result.estimated_lipschitz:.6g}")
     print(f"Total runtime [s]: {result.total_runtime_s:.6g}")

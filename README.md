@@ -1,52 +1,82 @@
-# Reimaged Snapshot NUFFT Workflow
+# Reimaged
 
-This repository contains a compact snapshot radio-imaging workflow built around:
+This repository is a snapshot radio-imaging sandbox built around `torchkbnufft`.
 
-- a CASA-style array configuration file in Earth-centered Earth-fixed `XYZ` coordinates
-- a FITS image cube used as the sky brightness model
-- `torchkbnufft` for forward sampling and adjoint / iterative image reconstruction
+Current implemented scope:
 
-The current implementation assumes **snapshot imaging everywhere**. There is **no time synthesis** in the UV coverage, visibility generation, PSF, or reconstruction scripts.
+- snapshot-only forward imaging from a FITS sky image to irregular visibilities
+- adjoint dirty-image reconstruction
+- dirty beam / PSF generation
+- least-squares direct minimization
+- image-domain $L_1$ sparse imaging
+- Haar-wavelet sparse imaging
+- smoothed-TV imaging
+- optional Toeplitz-accelerated normal-operator evaluations
+- benchmarking scripts for runtime and fidelity comparisons
 
-The FITS image plane is also **zero-padded by default before downstream processing**:
+This is still a **2D snapshot imaging** framework. It does **not** yet include:
 
-- default pad factor: `1.6`
-- example: `1000 x 1000 -> 1600 x 1600`
-- for the provided file: `2048 x 2048 -> 3277 x 3277`
+- time synthesis
+- wide-field $w$-term correction
+- primary beam modeling
+- multi-frequency imaging
+- full ADMM / primal-dual mixed-prior solvers
 
-## Repository Contents
+## 1. Repository Layout
 
 - `fasr-a_random_spiral_hybrid_120.cfg`
-  - Array configuration file.
-  - Header metadata includes `#COFA` and `#coordsys=XYZ`.
-  - Antenna rows are interpreted as `x y z diam pad`.
+  - CASA-style array configuration in ECEF `XYZ`.
 - `solar_disk_model_20201126.4GHz.fits`
-  - Input FITS image cube.
-  - The provided file contains a `(1, 1, 2048, 2048)` image with celestial WCS.
+  - source FITS model image
+  - ignored by git
 - `scripts/radio_utils.py`
-  - Shared parsing, coordinate conversion, baseline generation, FITS-plane extraction, UV-to-`ktraj` conversion, and visibility file helpers.
-- `scripts/image_inspection.py`
-  - FITS inspection and plotting.
-- `scripts/uv_cov.py`
-  - Antenna layout and snapshot UV coverage plotting.
+  - FITS-plane loading, padding, sanitization, array parsing, baseline geometry, UV conversion, device resolution
+- `operators.py`
+  - shared snapshot NUFFT operator class
+- `regularizers.py`
+  - soft thresholding, positivity thresholding, Haar-wavelet transforms, wavelet penalties
+- `solvers.py`
+  - direct minimization, $L_1$ CS, wavelet CS, smoothed-TV solvers
 - `scripts/image_to_visibility_tkb.py`
-  - Forward NUFFT: image to snapshot visibilities.
+  - image $\to$ visibilities
 - `scripts/visibility_to_image_tkb.py`
-  - Adjoint NUFFT: visibilities to dirty-image style reconstruction.
+  - visibilities $\to$ adjoint image
 - `scripts/dirty_beam_tkb.py`
-  - Dirty beam / PSF visualization from the sampled UV coverage.
+  - dirty beam / PSF
 - `scripts/iterative_inversion_tkb.py`
-  - Iterative inversion using the forward and adjoint NUFFT pair.
+  - baseline iterative least-squares inversion
+- `scripts/direct_minimization_tkb.py`
+  - weighted direct minimization
+- `scripts/cs_imaging_tkb.py`
+  - compressed-sensing imaging with image-domain $L_1$ or Haar-wavelet sparsity
+- `scripts/tv_imaging_tkb.py`
+  - smoothed-TV imaging
+- `scripts/reimaged.py`
+  - experimental autograd image optimization path
+- `benchmark/run_reconstruction_benchmarks.py`
+  - method/runtime/fidelity comparison harness
+- `docs/iter.md`
+  - details on the earlier iterative least-squares solver
+- `docs/reimaged.md`
+  - details on the experimental autograd reconstruction path
+- `docs/compress_sensing.md`
+  - current compressed-sensing and regularized-imaging details
 
-## Environment
+## 2. Environment
 
-All testing and plotting have been run in:
+Testing has been done in:
 
 ```bash
 conda activate lwa
 ```
 
-Expected Python packages:
+Equivalent command form:
+
+```bash
+conda run -n lwa python ...
+```
+
+Required packages in the current code path:
 
 - `numpy`
 - `matplotlib`
@@ -54,430 +84,414 @@ Expected Python packages:
 - `torch`
 - `torchkbnufft`
 
-If you prefer not to activate the shell environment manually, every command below can be run as:
+No external wavelet package is required. The repo currently uses an internal orthonormal Haar implementation.
 
-```bash
-conda run -n lwa python ...
-```
+## 3. Geometry and Data Conventions
 
-## Core Assumptions
+### 3.1 Snapshot-only convention
 
-- Snapshot only.
-  - A single hour angle is used via `--hour-angle-hour`.
-  - No Earth-rotation synthesis is performed.
-- The array config is ECEF `XYZ`.
-  - The scripts require `#coordsys=XYZ`.
-- The array reference longitude and latitude come from `#COFA`.
-- The input FITS plane is treated as the image on which the NUFFT acts.
-- After FITS-plane extraction, the image is zero-padded by a factor of `1.6` in each axis before all downstream processing.
-- Padding is centered.
-  - zeros are added symmetrically, up to one-pixel imbalance when needed by odd target sizes
-- The FITS header is updated after padding.
-  - `NAXIS1` and `NAXIS2` are changed to the padded shape
-  - `CRPIX1` and `CRPIX2` are shifted so celestial WCS stays aligned with the original image content
-- Pixel-to-trajectory mapping is derived from the FITS angular pixel size:
-  - `omega_x = 2 * pi * u * CDELT1_rad`
-  - `omega_y = 2 * pi * v * CDELT2_rad`
-- `torchkbnufft` expects trajectory coordinates in radians per voxel, typically in a range roughly comparable to `[-pi, pi]`.
-- The forward and adjoint operators are used with `norm="ortho"`.
+All scripts assume a single hour angle. There is no time synthesis.
 
-## Coordinate Flow
+### 3.2 FITS preprocessing
 
-The geometric path used by the scripts is:
+After loading the selected FITS plane:
 
-1. Read ECEF antenna coordinates from the `.cfg` file.
-2. Convert ECEF to local ENU using `#COFA`.
-3. Form all unique baselines from the antenna locations.
-4. Convert ENU baselines to snapshot `u,v,w` coordinates in wavelengths for the requested declination and hour angle.
-5. Convert `u,v` in wavelengths into `torchkbnufft` `ktraj` coordinates using the FITS image pixel scale.
+- the image is zero-padded by a factor of `1.6`
+- the padding is centered
+- `CRPIX1/2` are shifted consistently
+- all non-finite and negative pixels are set to zero
 
-The helper functions for this live in `scripts/radio_utils.py`.
+For the provided file:
 
-The padding is applied in `load_fits_plane(...)`, so every FITS-driven script inherits the same padded geometry automatically.
+$$
+2048 \times 2048 \;\rightarrow\; 3277 \times 3277
+$$
 
-## Data Products and File Formats
+### 3.3 Coordinate flow
 
-### Forward visibility NPZ
+The geometric path is:
 
-Produced by `scripts/image_to_visibility_tkb.py`.
+1. read antenna ECEF coordinates from the `.cfg`
+2. convert ECEF $\to$ ENU using `#COFA`
+3. form all baselines
+4. convert baselines to snapshot $u,v,w$ in wavelengths
+5. map $u,v$ to NUFFT trajectory coordinates
 
-Stored fields:
+The UV-to-trajectory mapping is:
 
-- `u_lambda`
-- `v_lambda`
-- `w_lambda`
-- `vis_real`
-- `vis_imag`
-- `vis_abs`
-- `hour_angles_rad`
-- `antenna_pairs`
-- `plane_selection`
+$$
+\omega_x = 2\pi u \,\Delta x
+$$
 
-### Adjoint reconstruction NPZ
+$$
+\omega_y = 2\pi v \,\Delta y
+$$
 
-Produced by `scripts/visibility_to_image_tkb.py`.
+with:
 
-Stored fields:
+- $\Delta x =$ FITS `CDELT1` in radians per pixel
+- $\Delta y =$ FITS `CDELT2` in radians per pixel
 
-- `recon_real`
-- `recon_abs`
-- `recon_scaled`
-- `residual`
-- `scale`
-- `plane_selection`
-- `u_lambda`
-- `v_lambda`
+The stored `ktraj` convention is:
 
-### Dirty beam / PSF NPZ
+$$
+\mathrm{ktraj} =
+\begin{bmatrix}
+\omega_y \\
+\omega_x
+\end{bmatrix}
+$$
 
-Produced by `scripts/dirty_beam_tkb.py`.
+## 4. Implemented Operator Layer
 
-Stored fields:
+The central abstraction is [operators.py](./operators.py).
 
-- `psf_real`
-- `psf_abs`
-- `psf_real_norm`
-- `psf_abs_norm`
-- `center_line_x`
-- `center_line_y`
-- `peak_index`
-- `plane_selection`
-- `hermitian_augmented`
+The shared operator class is:
 
-### Iterative reconstruction NPZ
+$$
+A : x \mapsto y
+$$
 
-Produced by `scripts/iterative_inversion_tkb.py`.
+with:
 
-Stored fields:
+- `forward(x)` for $Ax$
+- `adjoint(y)` for $A^H y$
+- `normal(x)` for $A^H W^H W A x$
+- `rhs(y)` for $A^H W^H W y$
+- `data_residual(x, y)` for $Ax - y$
 
-- `recon_real`
-- `recon_abs`
-- `recon_scaled`
-- `residual`
-- `losses`
-- `loss_changes`
-- `iteration_times_s`
-- `cumulative_times_s`
-- `total_runtime_s`
-- `step_size`
-- `estimated_lipschitz`
-- `scale`
-- `plane_selection`
-- `hermitian_augmented`
+### 4.1 Hermitian augmentation
 
-## Scripts
+When enabled:
 
-### 1. Inspect the FITS image
+$$
+(u, v, y) \mapsto \left[(u, v, y),\, (-u, -v, \overline{y})\right]
+$$
 
-```bash
-python scripts/image_inspection.py solar_disk_model_20201126.4GHz.fits
-```
+This is handled centrally by the operator constructor, not reimplemented in each solver.
 
-Purpose:
+### 4.2 Weights
 
-- loads one 2D plane from the FITS image
-- applies the default zero-padding step
-- uses celestial WCS axes when available
-- writes a PNG inspection image
+The operator accepts a real diagonal residual-weight vector.
 
-Key options:
+The weighted data-fidelity term is:
 
-- `--hdu`
-- `--indices`
-- `--cmap`
-- `--percentile`
-- `--output`
+$$
+f(x) = \frac12 \left\| W(Ax-y) \right\|_2^2
+$$
 
-Default output:
+and the corresponding gradient term is:
 
-- `solar_disk_model_20201126.4GHz_inspection.png`
+$$
+\nabla f(x) = A^H W^H W (Ax-y)
+$$
 
-### 2. Plot antenna layout and snapshot UV coverage
+### 4.3 Toeplitz acceleration
 
-```bash
-python scripts/uv_cov.py fasr-a_random_spiral_hybrid_120.cfg
-```
+When `use_toeplitz=True`, the operator precomputes a Toeplitz kernel using `torchkbnufft.calc_toeplitz_kernel` and evaluates:
 
-Purpose:
+$$
+A^H W^H W A x \approx T x
+$$
 
-- parses the array config
-- converts antenna positions to local ENU
-- plots antenna distribution
-- plots snapshot UV coverage for one hour angle
+with `torchkbnufft.ToepNufft`.
 
-Key options:
+The canonical forward and adjoint definitions remain explicit. Toeplitz is only an acceleration path for repeated normal-operator evaluations.
 
-- `--freq-hz`
-- `--dec-deg`
-- `--hour-angle-hour`
-- `--label-pads`
-- `--output`
+## 5. Implemented Solvers
 
-Default output:
+### 5.1 Adjoint image
 
-- `fasr-a_random_spiral_hybrid_120_uv_coverage.png`
+Implemented in [visibility_to_image_tkb.py](./scripts/visibility_to_image_tkb.py).
 
-Important note:
+This computes:
 
-- the UV panel includes both sampled points and their mirrored `(-u, -v)` counterparts for visualization
+$$
+x_{\mathrm{dirty}} = \Re(A^H y)
+$$
 
-### 3. Forward NUFFT: image to snapshot visibilities
+It is a dirty image, not a deconvolved inverse.
+
+### 5.2 Direct minimization
+
+Implemented in [direct_minimization_tkb.py](./scripts/direct_minimization_tkb.py).
+
+Current objective:
+
+$$
+\min_x \frac12 \left\| W(Ax-y) \right\|_2^2 + \frac{\lambda_2}{2}\|x\|_2^2
+$$
+
+Implemented modes:
+
+- gradient descent
+- conjugate gradient on the normal equations
+- Adam
+
+The CG path is currently the strongest least-squares baseline.
+
+### 5.3 Image-domain $L_1$ sparse imaging
+
+Implemented in [cs_imaging_tkb.py](./scripts/cs_imaging_tkb.py) with `--prior l1`.
+
+Objective:
+
+$$
+\min_x \frac12 \left\| W(Ax-y) \right\|_2^2 + \lambda_1 \|x\|_1
+$$
+
+with optional positivity:
+
+$$
+x \ge 0
+$$
+
+Implemented modes:
+
+- ISTA
+- FISTA
+
+### 5.4 Haar-wavelet sparse imaging
+
+Implemented in [cs_imaging_tkb.py](./scripts/cs_imaging_tkb.py) with `--prior wavelet`.
+
+Current internal wavelet:
+
+- orthonormal Haar
+- built in to `regularizers.py`
+- multi-level support
+
+Current objective:
+
+$$
+\min_x \frac12 \left\| W(Ax-y) \right\|_2^2 + \lambda_w \|\Psi_{\mathrm{detail}} x\|_1
+$$
+
+where:
+
+- $\Psi_{\mathrm{detail}}$ means Haar-detail coefficients only
+- the approximation band is left unthresholded in the proximal step
+
+This gives a practical first wavelet path without adding an external dependency.
+
+### 5.5 Smoothed-TV imaging
+
+Implemented in [tv_imaging_tkb.py](./scripts/tv_imaging_tkb.py).
+
+Current objective:
+
+$$
+\min_{x \ge 0}
+\frac12 \left\| W(Ax-y) \right\|_2^2
++
+\lambda_{\mathrm{TV}} \,\mathrm{TV}_{\varepsilon}(x)
+$$
+
+with smoothed isotropic TV:
+
+$$
+\mathrm{TV}_{\varepsilon}(x)
+=
+\sum_{i,j} \sqrt{(D_x x)^2 + (D_y x)^2 + \varepsilon}
+$$
+
+The current solver is a first practical stage:
+
+- gradient descent or Adam
+- positivity option
+- Toeplitz-accelerated data-term gradients when requested
+
+It is not yet the full primal-dual TV solver from the longer roadmap.
+
+## 6. Main CLI Entry Points
+
+### Forward model
 
 ```bash
 python scripts/image_to_visibility_tkb.py \
   solar_disk_model_20201126.4GHz.fits \
-  fasr-a_random_spiral_hybrid_120.cfg
+  fasr-a_random_spiral_hybrid_120.cfg \
+  --hour-angle-hour 7
 ```
 
-Purpose:
-
-- reads a FITS image plane
-- zero-pads the image plane before NUFFT evaluation
-- computes snapshot baselines and UV coordinates
-- converts UV points to `torchkbnufft` trajectory coordinates
-- samples the image with `KbNufft`
-
-Key options:
-
-- `--hdu`
-- `--indices`
-- `--freq-hz`
-- `--dec-deg`
-- `--hour-angle-hour`
-- `--device`
-- `--dtype`
-- `--output-prefix`
-
-Default outputs:
-
-- `solar_disk_model_20201126.4GHz_fasr-a_random_spiral_hybrid_120_tkb.npz`
-- `solar_disk_model_20201126.4GHz_fasr-a_random_spiral_hybrid_120_tkb.png`
-
-### 4. Adjoint NUFFT: visibilities back to image space
+### Adjoint
 
 ```bash
-python scripts/visibility_to_image_tkb.py \
-  solar_disk_model_20201126.4GHz_fasr-a_random_spiral_hybrid_120_tkb.npz \
-  solar_disk_model_20201126.4GHz.fits
+python scripts/visibility_to_image_tkb.py VIS_NPZ TEMPLATE_FITS
 ```
 
-Purpose:
-
-- reads saved visibilities
-- reloads the same padded FITS image geometry
-- rebuilds `ktraj`
-- applies `KbNufftAdjoint`
-- plots the original image, the adjoint image, its magnitude, and the residual
-
-Key options:
-
-- `--hdu`
-- `--indices`
-- `--device`
-- `--dtype`
-- `--output-prefix`
-
-Default outputs:
-
-- `solar_disk_model_20201126.4GHz_fasr-a_random_spiral_hybrid_120_tkb_adjoint.npz`
-- `solar_disk_model_20201126.4GHz_fasr-a_random_spiral_hybrid_120_tkb_adjoint.png`
-
-Important note:
-
-- this is an adjoint reconstruction, not a true inverse and not a deconvolved image
-
-### 5. Plot the dirty beam / PSF
+### Direct least squares
 
 ```bash
-python scripts/dirty_beam_tkb.py \
-  solar_disk_model_20201126.4GHz_fasr-a_random_spiral_hybrid_120_tkb.npz \
-  solar_disk_model_20201126.4GHz.fits
+python scripts/direct_minimization_tkb.py VIS_NPZ TEMPLATE_FITS \
+  --solver cg \
+  --iterations 8 \
+  --use-toeplitz
 ```
 
-Purpose:
-
-- uses unit visibilities on the sampled UV coordinates
-- reloads the same padded FITS image geometry
-- applies `KbNufftAdjoint`
-- plots the normalized real PSF, normalized magnitude PSF, and central cuts
-
-Key options:
-
-- `--hdu`
-- `--indices`
-- `--device`
-- `--dtype`
-- `--no-hermitian`
-- `--output-prefix`
-
-Default outputs:
-
-- `solar_disk_model_20201126.4GHz_fasr-a_random_spiral_hybrid_120_tkb_dirty_beam.npz`
-- `solar_disk_model_20201126.4GHz_fasr-a_random_spiral_hybrid_120_tkb_dirty_beam.png`
-
-Important note:
-
-- Hermitian augmentation is enabled by default for the PSF script
-- this mirrors UV samples and uses conjugate symmetry appropriate for a real image model
-
-### 6. Iterative inversion using the forward + adjoint pair
+### Image-domain $L_1$
 
 ```bash
-python scripts/iterative_inversion_tkb.py \
-  solar_disk_model_20201126.4GHz_fasr-a_random_spiral_hybrid_120_tkb.npz \
-  solar_disk_model_20201126.4GHz.fits
+python scripts/cs_imaging_tkb.py VIS_NPZ TEMPLATE_FITS \
+  --prior l1 \
+  --solver fista \
+  --lambda-l1 1e-2 \
+  --positivity \
+  --use-toeplitz
 ```
 
-Purpose:
-
-- solves a basic least-squares imaging problem with repeated forward and adjoint evaluations
-- runs on the padded FITS image grid
-- uses Landweber-style gradient descent
-- estimates a stable step size from a power iteration when `--step-size` is not provided
-- tracks benchmark timing and per-iteration loss change
-
-Key options:
-
-- `--hdu`
-- `--indices`
-- `--iterations`
-- `--step-size`
-- `--power-iters`
-- `--step-scale`
-- `--init`
-- `--no-enforce-real`
-- `--no-hermitian`
-- `--device`
-- `--dtype`
-- `--output-prefix`
-
-Default outputs:
-
-- `solar_disk_model_20201126.4GHz_fasr-a_random_spiral_hybrid_120_tkb_iterative.npz`
-- `solar_disk_model_20201126.4GHz_fasr-a_random_spiral_hybrid_120_tkb_iterative.png`
-
-Plot contents:
-
-- original image
-- iterative reconstruction
-- residual image
-- log-scale plot of `|loss_k - loss_{k-1}|`
-
-Benchmark fields:
-
-- `iteration_times_s`
-- `cumulative_times_s`
-- `total_runtime_s`
-
-Plot timing annotation:
-
-- the lower-right panel uses iteration number on the bottom axis
-- the top axis shows cumulative elapsed time in seconds
-
-## Example End-to-End Run
+### Haar-wavelet sparsity
 
 ```bash
-conda activate lwa
-
-python scripts/image_inspection.py solar_disk_model_20201126.4GHz.fits
-
-python scripts/uv_cov.py fasr-a_random_spiral_hybrid_120.cfg
-
-python scripts/image_to_visibility_tkb.py \
-  solar_disk_model_20201126.4GHz.fits \
-  fasr-a_random_spiral_hybrid_120.cfg
-
-python scripts/visibility_to_image_tkb.py \
-  solar_disk_model_20201126.4GHz_fasr-a_random_spiral_hybrid_120_tkb.npz \
-  solar_disk_model_20201126.4GHz.fits
-
-python scripts/dirty_beam_tkb.py \
-  solar_disk_model_20201126.4GHz_fasr-a_random_spiral_hybrid_120_tkb.npz \
-  solar_disk_model_20201126.4GHz.fits
-
-python scripts/iterative_inversion_tkb.py \
-  solar_disk_model_20201126.4GHz_fasr-a_random_spiral_hybrid_120_tkb.npz \
-  solar_disk_model_20201126.4GHz.fits \
-  --iterations 6 --power-iters 3
+python scripts/cs_imaging_tkb.py VIS_NPZ TEMPLATE_FITS \
+  --prior wavelet \
+  --solver fista \
+  --wavelet haar \
+  --wavelet-levels 2 \
+  --lambda-wavelet 1e-2 \
+  --positivity \
+  --use-toeplitz
 ```
 
-## Tested Results in This Workspace
+### TV imaging
 
-These values were obtained from the provided data files in the `lwa` environment.
+```bash
+python scripts/tv_imaging_tkb.py VIS_NPZ TEMPLATE_FITS \
+  --solver gd \
+  --lambda-tv 1e-3 \
+  --positivity \
+  --use-toeplitz
+```
 
-FITS inspection:
+## 7. Benchmarking
 
-- selected plane shape after padding: `(3277, 3277)`
-- leading-dimension selection: `(0, 0)`
-- data range: `min=-0.154187`, `max=43.0118`
+The benchmark harness is [run_reconstruction_benchmarks.py](./benchmark/run_reconstruction_benchmarks.py).
 
-Snapshot UV coverage at default settings:
+It compares:
 
-- observatory: `FASR`
-- antennas: `120`
-- baselines: `7140`
-- declination used: `39.584610 deg`
-- snapshot hour angle: `0.0 hr`
-- wavelength at `4 GHz`: `0.074948 m`
+- adjoint
+- direct CG
+- image-domain $L_1$ FISTA
+- Haar-wavelet FISTA
+- TV gradient descent
 
-Forward NUFFT:
+Current benchmark metrics:
 
-- antennas: `120`
-- baselines: `7140`
-- `ktraj` shape: `(2, 7140)`
-- omega range: `[-2.192246, 1.799731] rad/voxel`
-- padded image shape: `(3277, 3277)`
+- runtime
+- image RMSE after optimal linear scaling to the padded template image
+- normalized RMSE
+- mean absolute visibility residual
+- final objective value
 
-Adjoint reconstruction:
+Example:
 
-- scale factor: `0.317317`
-- residual RMSE: `0.122572`
+```bash
+python benchmark/run_reconstruction_benchmarks.py \
+  VIS_NPZ \
+  TEMPLATE_FITS \
+  --use-toeplitz \
+  --positivity
+```
 
-Dirty beam / PSF:
+Outputs go to:
 
-- Hermitian augmentation: `True`
-- `ktraj` shape: `(2, 14280)`
-- peak index: `(1638, 1638)`
-- peak magnitude: `2.17882`
+- `benchmark/results/*.csv`
+- `benchmark/results/*.json`
+- `benchmark/results/*_runtime_vs_rmse.png`
+- `benchmark/results/*_runtime_vs_vis.png`
 
-Iterative inversion example with `--iterations 6 --power-iters 3`:
+That directory is ignored by git.
 
-- Hermitian augmentation: `True`
-- initialization: `adjoint`
-- step size: `0.128068`
-- estimated Lipschitz constant: `7.0275`
-- total runtime: `9.90679 s`
-- average iteration time: `1.65113 s`
-- residual RMSE: `0.0961051`
-- initial loss: `1200.04`
-- final loss: `0.251053`
-- initial loss change: `1168.76`
-- final loss change: `0.168164`
+## 8. Current Implemented Progress vs Roadmap
 
-## Known Limitations
+### Step 1. Shared operator abstraction
 
-- Snapshot imaging only.
-- No time synthesis.
-- No density compensation.
-- No primary beam model.
-- No `w`-term correction in the imaging operator.
-- No deconvolution such as CLEAN.
-- No regularization beyond simple real-valued projection in the iterative solver.
-- The current iterative method is a basic gradient method, not a production-grade imaging solver.
+Implemented.
 
-## External References
+What exists:
 
-- `torchkbnufft` basic documentation:
-  - <https://torchkbnufft.readthedocs.io/en/stable/basic.html>
-- `KbNufftAdjoint` documentation:
-  - <https://torchkbnufft.readthedocs.io/en/stable/generated/torchkbnufft.KbNufftAdjoint.html>
-- Referenced configuration-related repository:
-  - <https://github.com/ovro-eovsa/fasr-array-config-simul>
+- central `SnapshotNufftOperator`
+- centralized Hermitian handling
+- centralized weighting
+- centralized explicit and Toeplitz normal-operator paths
+- older adjoint / PSF / iterative scripts moved onto the shared operator
 
-## Next Extensions
+### Step 2. Weighted direct minimization
 
-- add density compensation for better dirty-image behavior
-- add PSF-aware deconvolution
-- add regularized iterative solvers
-- add `w`-term handling
-- add export to a more standard visibility table format
+Implemented in first useful form.
+
+What exists:
+
+- `gd`
+- `cg`
+- `adam`
+- optional residual weights
+- optional positivity in projected methods
+- L2 stabilization
+- timing and fidelity outputs
+
+### Step 3. Toeplitz acceleration
+
+Implemented in first useful form.
+
+What exists:
+
+- Toeplitz kernel precompute in the operator
+- Toeplitz `normal()` path
+- Toeplitz support in direct, $L_1$, wavelet, and TV solvers
+
+Current caution:
+
+- Toeplitz runs are GPU-memory heavier
+- sequential execution is safer than launching multiple Toeplitz-heavy jobs in parallel on this GPU
+
+### Step 4. Positivity + TV
+
+Implemented in first useful form.
+
+What exists:
+
+- positivity projection
+- smoothed isotropic TV penalty
+- TV CLI and saved diagnostics
+
+What does not exist yet:
+
+- Chambolle-Pock / PDHG / ADMM TV solver
+
+### Step 5. Wavelet sparsity
+
+Implemented in first useful form.
+
+What exists:
+
+- built-in Haar transform
+- multi-level Haar-detail sparsity
+- wavelet FISTA/ISTA path
+
+What does not exist yet:
+
+- external wavelet families such as `db4`
+- mixed wavelet + TV solver
+
+## 9. Current Limitations
+
+The main remaining gaps are:
+
+- real natural / uniform weighting rules
+- more sophisticated density compensation
+- primal-dual TV
+- mixed wavelet + TV priors
+- broader wavelet families
+- wide-field and beam physics
+
+So the repository is now beyond a minimal demo, but it is still not a full production radio-imaging package.
+
+## 10. Related Notes
+
+- [compress_sensing.md](./docs/compress_sensing.md)
+  - regularized and sparse imaging details
+- [iter.md](./docs/iter.md)
+  - iterative least-squares derivation
+- [reimaged.md](./docs/reimaged.md)
+  - legacy experimental autograd image-parameter optimization path

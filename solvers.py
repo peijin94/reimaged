@@ -7,7 +7,13 @@ import numpy as np
 import torch
 
 from operators import SnapshotNufftOperator
-from regularizers import l1_penalty, positivity_soft_threshold, soft_threshold
+from regularizers import (
+    l1_penalty,
+    positivity_soft_threshold,
+    soft_threshold,
+    wavelet_detail_l1_penalty,
+    wavelet_soft_threshold,
+)
 
 
 @dataclass
@@ -45,6 +51,49 @@ class CompressedSensingResult:
     step_size: float
     estimated_lipschitz: float
     lambda_l1: float
+    positivity: bool
+
+
+@dataclass
+class TvImagingResult:
+    image: torch.Tensor
+    pred_vis: torch.Tensor
+    dirty_init: torch.Tensor
+    losses: np.ndarray
+    data_fidelity: np.ndarray
+    tv_penalty: np.ndarray
+    weighted_chi_square: np.ndarray
+    iteration_times_s: np.ndarray
+    cumulative_times_s: np.ndarray
+    total_runtime_s: float
+    iterations_run: int
+    solver: str
+    step_size: float
+    estimated_lipschitz: float
+    lambda_tv: float
+    positivity: bool
+    tv_epsilon: float
+
+
+@dataclass
+class WaveletImagingResult:
+    image: torch.Tensor
+    pred_vis: torch.Tensor
+    dirty_init: torch.Tensor
+    losses: np.ndarray
+    data_fidelity: np.ndarray
+    wavelet_penalty: np.ndarray
+    weighted_chi_square: np.ndarray
+    iteration_times_s: np.ndarray
+    cumulative_times_s: np.ndarray
+    total_runtime_s: float
+    iterations_run: int
+    solver: str
+    step_size: float
+    estimated_lipschitz: float
+    lambda_wavelet: float
+    wavelet: str
+    levels: int
     positivity: bool
 
 
@@ -136,6 +185,30 @@ def _record_state(
     return pred_vis
 
 
+def _tv_value_and_grad(
+    image_real: torch.Tensor,
+    tv_epsilon: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    image_2d = image_real[0, 0]
+    dx = torch.zeros_like(image_2d)
+    dy = torch.zeros_like(image_2d)
+    dx[:, :-1] = image_2d[:, 1:] - image_2d[:, :-1]
+    dy[:-1, :] = image_2d[1:, :] - image_2d[:-1, :]
+
+    magnitude = torch.sqrt(dx.square() + dy.square() + float(tv_epsilon))
+    tv_value = torch.sum(magnitude)
+
+    px = dx / magnitude
+    py = dy / magnitude
+
+    grad = torch.zeros_like(image_2d)
+    grad[:, :-1] -= px[:, :-1]
+    grad[:, 1:] += px[:, :-1]
+    grad[:-1, :] -= py[:-1, :]
+    grad[1:, :] += py[:-1, :]
+    return tv_value, grad[None, None, :, :]
+
+
 def solve_weighted_least_squares(
     operator: SnapshotNufftOperator,
     target_vis: np.ndarray | torch.Tensor,
@@ -193,11 +266,11 @@ def solve_weighted_least_squares(
                 l2_lambda=l2_lambda,
             )
             resolved_step_size = step_scale / estimated_lipschitz
+        rhs = torch.real(operator.rhs(target_vis_tensor))
 
         for _ in range(iterations):
             iter_start = time.perf_counter()
-            residual = operator.forward(image_real) - target_vis_tensor
-            grad = torch.real(operator.adjoint(operator.apply_normal_weights(residual))) + float(l2_lambda) * image_real
+            grad = torch.real(operator.normal(image_real, l2_lambda=l2_lambda)) - rhs
             image_real = image_real - float(resolved_step_size) * grad
             image_real = _project_real_image(image_real, positivity=positivity)
             pred_vis = _record_state(
@@ -371,13 +444,13 @@ def solve_l1_sparse_imaging(
     pred_vis = record_state(image_real)
     run_start = time.perf_counter()
 
+    rhs = torch.real(operator.rhs(target_vis_tensor))
     y = image_real.clone()
     t_value = 1.0
 
     for _ in range(iterations):
         iter_start = time.perf_counter()
-        residual = operator.forward(y) - target_vis_tensor
-        grad = torch.real(operator.adjoint(operator.apply_normal_weights(residual)))
+        grad = torch.real(operator.normal(y)) - rhs
         x_next = prox(y - resolved_step_size * grad, resolved_step_size * float(lambda_l1))
 
         if solver == "fista":
@@ -411,5 +484,236 @@ def solve_l1_sparse_imaging(
         step_size=resolved_step_size,
         estimated_lipschitz=estimated_lipschitz,
         lambda_l1=float(lambda_l1),
+        positivity=positivity,
+    )
+
+
+def solve_smoothed_tv_imaging(
+    operator: SnapshotNufftOperator,
+    target_vis: np.ndarray | torch.Tensor,
+    solver: str = "gd",
+    init: str = "adjoint",
+    iterations: int = 20,
+    lambda_tv: float = 1e-2,
+    positivity: bool = False,
+    step_size: float | None = None,
+    learning_rate: float = 0.05,
+    power_iters: int = 4,
+    step_scale: float = 0.9,
+    tv_epsilon: float = 1e-6,
+) -> TvImagingResult:
+    solver = solver.lower()
+    if solver not in {"gd", "adam"}:
+        raise ValueError(f"Unsupported TV solver: {solver}")
+    if lambda_tv < 0.0:
+        raise ValueError(f"lambda_tv must be nonnegative, got {lambda_tv}.")
+    if tv_epsilon <= 0.0:
+        raise ValueError(f"tv_epsilon must be positive, got {tv_epsilon}.")
+
+    target_vis_tensor = operator.as_visibility_tensor(target_vis)
+    image_real, dirty_init = build_initial_image(
+        operator=operator,
+        target_vis=target_vis_tensor,
+        init=init,
+        positivity=positivity,
+    )
+
+    estimated_lipschitz = estimate_normal_operator_norm(
+        operator=operator,
+        power_iters=power_iters,
+        l2_lambda=0.0,
+    )
+    tv_lipschitz_bound = 8.0 / np.sqrt(float(tv_epsilon))
+    resolved_step_size = (
+        float(step_size)
+        if step_size is not None
+        else step_scale / (estimated_lipschitz + float(lambda_tv) * tv_lipschitz_bound)
+    )
+    rhs = torch.real(operator.rhs(target_vis_tensor))
+
+    losses: list[float] = []
+    data_terms: list[float] = []
+    tv_terms: list[float] = []
+    chi_squares: list[float] = []
+    iteration_times_s: list[float] = []
+
+    def record_state(current_image: torch.Tensor) -> torch.Tensor:
+        with torch.no_grad():
+            pred_vis = operator.forward(current_image)
+            data_fidelity = operator.weighted_data_fidelity(pred_vis, target_vis_tensor)
+            tv_value, _ = _tv_value_and_grad(current_image, tv_epsilon=tv_epsilon)
+            tv_term = float(lambda_tv) * tv_value
+            total_loss = data_fidelity + tv_term
+        losses.append(float(total_loss.detach().cpu().item()))
+        data_terms.append(float(data_fidelity.detach().cpu().item()))
+        tv_terms.append(float(tv_term.detach().cpu().item()))
+        chi_squares.append(float((2.0 * data_fidelity).detach().cpu().item()))
+        return pred_vis
+
+    pred_vis = record_state(image_real)
+    run_start = time.perf_counter()
+
+    if solver == "adam":
+        image_param = torch.nn.Parameter(image_real.clone())
+        optimizer = torch.optim.Adam([image_param], lr=learning_rate)
+
+        for _ in range(iterations):
+            iter_start = time.perf_counter()
+            optimizer.zero_grad(set_to_none=True)
+            data_grad = torch.real(operator.normal(image_param)) - rhs
+            _tv_value, tv_grad = _tv_value_and_grad(image_param, tv_epsilon=tv_epsilon)
+            total_grad = data_grad + float(lambda_tv) * tv_grad
+            image_param.grad = total_grad
+            optimizer.step()
+            with torch.no_grad():
+                image_param.copy_(_project_real_image(image_param, positivity=positivity))
+            image_real = image_param.detach()
+            pred_vis = record_state(image_real)
+            iteration_times_s.append(time.perf_counter() - iter_start)
+    else:
+        for _ in range(iterations):
+            iter_start = time.perf_counter()
+            data_grad = torch.real(operator.normal(image_real)) - rhs
+            _tv_value, tv_grad = _tv_value_and_grad(image_real, tv_epsilon=tv_epsilon)
+            image_real = image_real - resolved_step_size * (data_grad + float(lambda_tv) * tv_grad)
+            image_real = _project_real_image(image_real, positivity=positivity)
+            pred_vis = record_state(image_real)
+            iteration_times_s.append(time.perf_counter() - iter_start)
+
+    total_runtime_s = time.perf_counter() - run_start
+    iteration_times_array = np.array(iteration_times_s, dtype=float)
+    cumulative_times_s = np.cumsum(iteration_times_array)
+
+    return TvImagingResult(
+        image=image_real.detach(),
+        pred_vis=pred_vis.detach(),
+        dirty_init=dirty_init.detach(),
+        losses=np.array(losses, dtype=float),
+        data_fidelity=np.array(data_terms, dtype=float),
+        tv_penalty=np.array(tv_terms, dtype=float),
+        weighted_chi_square=np.array(chi_squares, dtype=float),
+        iteration_times_s=iteration_times_array,
+        cumulative_times_s=cumulative_times_s,
+        total_runtime_s=total_runtime_s,
+        iterations_run=iterations,
+        solver=solver,
+        step_size=resolved_step_size,
+        estimated_lipschitz=estimated_lipschitz,
+        lambda_tv=float(lambda_tv),
+        positivity=positivity,
+        tv_epsilon=float(tv_epsilon),
+    )
+
+
+def solve_wavelet_sparse_imaging(
+    operator: SnapshotNufftOperator,
+    target_vis: np.ndarray | torch.Tensor,
+    solver: str = "fista",
+    init: str = "adjoint",
+    iterations: int = 20,
+    lambda_wavelet: float = 1e-2,
+    wavelet: str = "haar",
+    levels: int = 1,
+    positivity: bool = False,
+    step_size: float | None = None,
+    power_iters: int = 4,
+    step_scale: float = 0.9,
+) -> WaveletImagingResult:
+    solver = solver.lower()
+    if solver not in {"ista", "fista"}:
+        raise ValueError(f"Unsupported wavelet solver: {solver}")
+    if lambda_wavelet < 0.0:
+        raise ValueError(f"lambda_wavelet must be nonnegative, got {lambda_wavelet}.")
+    if levels < 1:
+        raise ValueError(f"levels must be >= 1, got {levels}.")
+
+    target_vis_tensor = operator.as_visibility_tensor(target_vis)
+    image_real, dirty_init = build_initial_image(
+        operator=operator,
+        target_vis=target_vis_tensor,
+        init=init,
+        positivity=positivity,
+    )
+
+    estimated_lipschitz = estimate_normal_operator_norm(
+        operator=operator,
+        power_iters=power_iters,
+        l2_lambda=0.0,
+    )
+    resolved_step_size = float(step_size) if step_size is not None else step_scale / estimated_lipschitz
+    rhs = torch.real(operator.rhs(target_vis_tensor))
+
+    losses: list[float] = []
+    data_terms: list[float] = []
+    wavelet_terms: list[float] = []
+    chi_squares: list[float] = []
+    iteration_times_s: list[float] = []
+
+    def record_state(current_image: torch.Tensor) -> torch.Tensor:
+        with torch.no_grad():
+            pred_vis = operator.forward(current_image)
+            data_fidelity = operator.weighted_data_fidelity(pred_vis, target_vis_tensor)
+            wavelet_term = float(lambda_wavelet) * wavelet_detail_l1_penalty(
+                current_image,
+                wavelet=wavelet,
+                levels=levels,
+            )
+            total_loss = data_fidelity + wavelet_term
+        losses.append(float(total_loss.detach().cpu().item()))
+        data_terms.append(float(data_fidelity.detach().cpu().item()))
+        wavelet_terms.append(float(wavelet_term.detach().cpu().item()))
+        chi_squares.append(float((2.0 * data_fidelity).detach().cpu().item()))
+        return pred_vis
+
+    pred_vis = record_state(image_real)
+    run_start = time.perf_counter()
+
+    y = image_real.clone()
+    t_value = 1.0
+
+    for _ in range(iterations):
+        iter_start = time.perf_counter()
+        grad = torch.real(operator.normal(y)) - rhs
+        x_next = wavelet_soft_threshold(
+            y - resolved_step_size * grad,
+            threshold=resolved_step_size * float(lambda_wavelet),
+            wavelet=wavelet,
+            levels=levels,
+            positivity=positivity,
+        )
+
+        if solver == "fista":
+            t_next = 0.5 * (1.0 + np.sqrt(1.0 + 4.0 * t_value * t_value))
+            y = x_next + ((t_value - 1.0) / t_next) * (x_next - image_real)
+            t_value = t_next
+        else:
+            y = x_next
+
+        image_real = x_next
+        pred_vis = record_state(image_real)
+        iteration_times_s.append(time.perf_counter() - iter_start)
+
+    total_runtime_s = time.perf_counter() - run_start
+    iteration_times_array = np.array(iteration_times_s, dtype=float)
+    cumulative_times_s = np.cumsum(iteration_times_array)
+
+    return WaveletImagingResult(
+        image=image_real.detach(),
+        pred_vis=pred_vis.detach(),
+        dirty_init=dirty_init.detach(),
+        losses=np.array(losses, dtype=float),
+        data_fidelity=np.array(data_terms, dtype=float),
+        wavelet_penalty=np.array(wavelet_terms, dtype=float),
+        weighted_chi_square=np.array(chi_squares, dtype=float),
+        iteration_times_s=iteration_times_array,
+        cumulative_times_s=cumulative_times_s,
+        total_runtime_s=total_runtime_s,
+        iterations_run=iterations,
+        solver=solver,
+        step_size=resolved_step_size,
+        estimated_lipschitz=estimated_lipschitz,
+        lambda_wavelet=float(lambda_wavelet),
+        wavelet=wavelet,
+        levels=levels,
         positivity=positivity,
     )

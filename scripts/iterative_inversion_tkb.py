@@ -10,16 +10,14 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
-import torchkbnufft as tkbn
+import sys
 
-from radio_utils import (
-    hermitian_augment_uv_vis,
-    load_fits_plane,
-    load_visibility_npz,
-    parse_index_list,
-    resolve_torch_device,
-    visibility_ktraj_from_uv,
-)
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from operators import SnapshotNufftOperator
+from radio_utils import load_fits_plane, load_visibility_npz, parse_index_list, resolve_torch_device
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -93,34 +91,6 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def estimate_lipschitz(
-    forward_op,
-    adjoint_op,
-    image_shape: tuple[int, int],
-    dtype: torch.dtype,
-    device: torch.device,
-    power_iters: int,
-) -> float:
-    x = torch.randn((1, 1) + image_shape, dtype=dtype, device=device)
-    x = x / torch.linalg.norm(x)
-
-    for _ in range(max(1, power_iters)):
-        y = forward_op(x)
-        x = adjoint_op(y)
-        norm_x = torch.linalg.norm(x)
-        norm_x_value = float(torch.abs(norm_x).detach().cpu().item())
-        if norm_x_value == 0.0:
-            return 1.0
-        x = x / norm_x
-
-    y = forward_op(x)
-    ax = adjoint_op(y)
-    numerator = torch.real(torch.sum(torch.conj(x) * ax))
-    denominator = torch.real(torch.sum(torch.conj(x) * x))
-    lipschitz = float((numerator / denominator).detach().cpu().item())
-    return max(lipschitz, 1e-12)
-
-
 def main() -> None:
     args = build_parser().parse_args()
 
@@ -131,45 +101,41 @@ def main() -> None:
     )
     u_lambda, v_lambda, vis = load_visibility_npz(args.vis_npz)
 
-    if not args.no_hermitian:
-        u_lambda, v_lambda, vis = hermitian_augment_uv_vis(u_lambda, v_lambda, vis)
-
-    ktraj = visibility_ktraj_from_uv(u_lambda, v_lambda, header)
-
     device = resolve_torch_device(args.device)
-    image_dtype = getattr(torch, args.dtype)
-    module_dtype = torch.float32 if image_dtype == torch.complex64 else torch.float64
-    plane_real_dtype = np.float32 if module_dtype == torch.float32 else np.float64
-
-    ktraj_tensor = torch.as_tensor(ktraj, dtype=torch.float32, device=device)
-    vis_tensor = torch.as_tensor(vis, dtype=image_dtype, device=device)[None, None, :]
-
-    nufft = tkbn.KbNufft(im_size=plane.shape, device=device, dtype=module_dtype)
-    adjoint = tkbn.KbNufftAdjoint(im_size=plane.shape, device=device, dtype=module_dtype)
-
-    def forward_op(x: torch.Tensor) -> torch.Tensor:
-        return nufft(x, ktraj_tensor, norm="ortho")
-
-    def adjoint_op(y: torch.Tensor) -> torch.Tensor:
-        return adjoint(y, ktraj_tensor, norm="ortho")
+    operator = SnapshotNufftOperator.from_uv(
+        image_shape=plane.shape,
+        u_lambda=u_lambda,
+        v_lambda=v_lambda,
+        header=header,
+        device=device,
+        dtype=args.dtype,
+        hermitian=not args.no_hermitian,
+    )
+    vis_tensor = operator.as_visibility_tensor(vis)
+    plane_real_dtype = np.float32 if operator.real_dtype == torch.float32 else np.float64
 
     if args.init == "adjoint":
-        x = adjoint_op(vis_tensor)
+        x = operator.adjoint(vis_tensor) if args.no_enforce_real else torch.real(operator.adjoint(vis_tensor))
     else:
-        x = torch.zeros((1, 1) + plane.shape, dtype=image_dtype, device=device)
-
-    if not args.no_enforce_real:
-        x = torch.real(x).to(image_dtype)
+        init_dtype = operator.complex_dtype if args.no_enforce_real else operator.real_dtype
+        x = torch.zeros((1, 1) + plane.shape, dtype=init_dtype, device=device)
 
     if args.step_size is None:
-        lipschitz = estimate_lipschitz(
-            forward_op=forward_op,
-            adjoint_op=adjoint_op,
-            image_shape=plane.shape,
-            dtype=image_dtype,
-            device=device,
-            power_iters=args.power_iters,
-        )
+        x_probe = torch.randn((1, 1) + plane.shape, dtype=operator.real_dtype, device=device)
+        x_probe = x_probe / torch.linalg.norm(x_probe)
+        for _ in range(max(1, args.power_iters)):
+            x_probe = torch.real(operator.normal(x_probe))
+            norm_x = torch.linalg.norm(x_probe)
+            norm_x_value = float(norm_x.detach().cpu().item())
+            if norm_x_value == 0.0:
+                lipschitz = 1.0
+                break
+            x_probe = x_probe / norm_x
+        else:
+            ax = torch.real(operator.normal(x_probe))
+            numerator = torch.sum(x_probe * ax)
+            denominator = torch.sum(x_probe.square())
+            lipschitz = max(float((numerator / denominator).detach().cpu().item()), 1e-12)
         step_size = args.step_scale / lipschitz
     else:
         lipschitz = np.nan
@@ -181,12 +147,12 @@ def main() -> None:
 
     for _ in range(args.iterations):
         iter_start = time.perf_counter()
-        residual = forward_op(x) - vis_tensor
+        residual = operator.data_residual(x, vis_tensor, weighted=False)
         loss = 0.5 * torch.mean(torch.abs(residual) ** 2)
-        grad = adjoint_op(residual)
+        grad = operator.adjoint(residual) if args.no_enforce_real else torch.real(operator.adjoint(residual))
         x = x - step_size * grad
         if not args.no_enforce_real:
-            x = torch.real(x).to(image_dtype)
+            x = torch.real(x).to(operator.real_dtype)
         losses.append(float(loss.detach().cpu().item()))
         iteration_times_s.append(time.perf_counter() - iter_start)
 
@@ -295,7 +261,7 @@ def main() -> None:
     print(f"Selected plane shape: {plane.shape}")
     print(f"Leading-dimension selection: {selection if selection else '(none)'}")
     print(f"Resolved device: {device}")
-    print(f"ktraj shape: {ktraj.shape}")
+    print(f"ktraj shape: {tuple(operator.ktraj_tensor.shape)}")
     print(f"Hermitian augmentation: {not args.no_hermitian}")
     print(f"Initialization: {args.init}")
     print(f"Iterations: {args.iterations}")
